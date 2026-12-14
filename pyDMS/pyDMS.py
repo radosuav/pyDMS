@@ -37,12 +37,23 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
         http://scikit-learn.org/stable/modules/generated/sklearn.tree.DecisionTreeRegressor.html
         for possibilities.
 
+    random_state: int (optional, default: None)
+        Seed for the random number generator, to make results reproducible. It is
+        an explicit __init__ parameter so that BaggingRegressor can seed each tree
+        when the bagging regressor itself is seeded.
+
     Returns
     -------
     None
     '''
-    def __init__(self, linearRegressionExtrapolationRatio=0.25, decisionTreeRegressorOpt={}):
-        super(DecisionTreeRegressorWithLinearLeafRegression, self).__init__(**decisionTreeRegressorOpt)
+
+    def __init__(self, linearRegressionExtrapolationRatio=0.25,
+                 decisionTreeRegressorOpt={},
+                 random_state=None):
+        treeOpt = decisionTreeRegressorOpt.copy()
+        if random_state is not None:
+            treeOpt["random_state"] = random_state
+        super().__init__(**treeOpt)
         self.decisionTreeRegressorOpt = decisionTreeRegressorOpt
         self.leafParameters = {}
         self.linearRegressionExtrapolationRatio = linearRegressionExtrapolationRatio
