@@ -10,7 +10,7 @@ from multiprocessing import Pool
 
 import numpy as np
 from osgeo import gdal
-from sklearn import tree, linear_model, ensemble, preprocessing
+from sklearn import tree, linear_model, ensemble, preprocessing, pipeline
 import sklearn.neural_network as ann_sklearn
 
 import pyDMS.pyDMSUtils as utils
@@ -28,8 +28,8 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
     ----------
     linearRegressionExtrapolationRatio: float (optional, default: 0.25)
         A limit on extrapolation allowed in the per-leaf linear regressions.
-        The ratio is multiplied by the range of values present in each leaves'
-        training dataset and added (substracted) to the maxiumum (minimum)
+        The ratio is multiplied by the range of values present in each leaf's
+        training dataset and added (subtracted) to the maximum (minimum)
         value.
 
     decisionTreeRegressorOpt: dictionary (optional, default: {})
@@ -42,14 +42,16 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
         an explicit __init__ parameter so that BaggingRegressor can seed each tree
         when the bagging regressor itself is seeded.
 
-    Returns
-    -------
-    None
+    leafRegressionAlpha: float (optional, default: 0.1)
+        Strength of the ridge penalty in the per-leaf linear regressions. The
+        input features are standardised within each leaf first, so the value
+        does not depend on the units of the high-resolution inputs.
     '''
 
     def __init__(self, linearRegressionExtrapolationRatio=0.25,
                  decisionTreeRegressorOpt={},
-                 random_state=None):
+                 random_state=None,
+                 leafRegressionAlpha=0.1):
         treeOpt = decisionTreeRegressorOpt.copy()
         if random_state is not None:
             treeOpt["random_state"] = random_state
@@ -57,25 +59,26 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
         self.decisionTreeRegressorOpt = decisionTreeRegressorOpt
         self.leafParameters = {}
         self.linearRegressionExtrapolationRatio = linearRegressionExtrapolationRatio
+        self.leafRegressionAlpha = leafRegressionAlpha
 
-    def fit(self, X, y, sample_weight, fitOpt={}):
-        ''' Build a decision tree regressor from the training set (X, y).
+    def fit(self, X, y, sample_weight=None, fitOpt={}):
+        ''' Build a decision tree regressor with per-leaf linear ridge regression from the training
+        set (X, y).
 
         Parameters
         ----------
-        X: array-like or sparse matrix, shape = [n_samples, n_features]
-            The training input samples. Internally, it will be converted to
-            dtype=np.float32 and if a sparse matrix is provided to a sparse
-            csc_matrix.
+        X: array-like, shape = [n_samples, n_features]
+            The training input samples.
 
-        y: array-like, shape = [n_samples] or [n_samples, n_outputs]
+        y: array-like, shape = [n_samples]
             The target values (real numbers). Use dtype=np.float64 and
             order='C' for maximum efficiency.
 
         sample_weight: array-like, shape = [n_samples] or None
             Sample weights. If None, then samples are equally weighted. Splits
             that would create child nodes with net zero or negative weight are
-            ignored while searching for a split in each node.
+            ignored while searching for a split in each node. Samples with zero weight (e.g.
+            out-of-bag samples in BaggingRegressor) are not used in the per-leaf regressions.
 
         fitOpt: dictionary (optional, default: {})
             Options to pass to DecisionTreeRegressor fit function. See
@@ -88,32 +91,39 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
         '''
 
         # Fit a normal regression tree
-        super(DecisionTreeRegressorWithLinearLeafRegression, self).fit(X, y, sample_weight,
-                                                                       **fitOpt)
+        super().fit(X, y, sample_weight=sample_weight, **fitOpt)
 
-        # Create a linear regression for all input points which fall into
-        # one output leaf
-        predictedValues = super(DecisionTreeRegressorWithLinearLeafRegression, self).predict(X)
-        leafValues = np.unique(predictedValues)
-        for value in leafValues:
-            ind = predictedValues == value
-            leafLinearRegrsion = linear_model.Ridge()
-            leafLinearRegrsion.fit(X[ind, :], y[ind])
-            self.leafParameters[value] = {"linearRegression": leafLinearRegrsion,
-                                          "max": np.max(y[ind]),
-                                          "min": np.min(y[ind])}
+        if sample_weight is None:
+            sample_weight = np.ones(X.shape[0])
 
+        leafIds = self.apply(X)
+        self.leafParameters = {}
+        for leafId in np.unique(leafIds):
+            # Only samples with positive weight are used, since BaggingRegressor marks out-of-bag
+            # samples with zero weight.
+            ind = (leafIds == leafId) & (sample_weight > 0)
+            if not ind.any():
+                continue
+            # Standardize features so that the ridge penalty does not depend on the units of the
+            # inputs.
+            leafLinearRegression = pipeline.make_pipeline(
+                preprocessing.StandardScaler(),
+                linear_model.Ridge(alpha=self.leafRegressionAlpha))
+            leafLinearRegression.fit(X[ind, :], y[ind],
+                                     standardscaler__sample_weight=sample_weight[ind],
+                                     ridge__sample_weight=sample_weight[ind])
+            self.leafParameters[leafId] = {"linearRegression": leafLinearRegression,
+                                           "max": np.max(y[ind]),
+                                           "min": np.min(y[ind])}
         return self
 
     def predict(self, X, predictOpt={}):
-        ''' Predict class or regression value for X.
+        ''' Predict regression value for X.
 
         Parameters
         ----------
-        X: array-like or sparse matrix of shape = [n_samples, n_features]
-            The input samples. Internally, it will be converted to
-            dtype=np.float32 and if a sparse matrix is provided to a sparse
-            csr_matrix.
+        X: array-like, shape = [n_samples, n_features]
+            The input samples.
 
         predictOpt: dictionary (optional, default: {})
             Options to pass to DecisionTreeRegressor predict function. See
@@ -122,27 +132,28 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
 
         Returns
         -------
-        y: array of shape = [n_samples] or [n_samples, n_outputs]
-            The predicted classes, or the predict values.
+        y: array of shape = [n_samples]
+            The predicted values.
         '''
 
-        # Do normal regression tree prediction
-        y = super(DecisionTreeRegressorWithLinearLeafRegression, self).predict(X, **predictOpt)
+        leafIds = self.apply(X, **predictOpt)
+        # Equivalent to calling super.predict() but without the need to walk the tree twice. This
+        # is only for fallback because the y values get overwritten in the per-leaf linear
+        # regression below
+        y = self.tree_.value[leafIds, 0, 0].copy()
 
-        # And also apply per-leaf linear regression
-        for leafValue in self.leafParameters.keys():
-            ind = y == leafValue
-            if X[ind, :].size > 0:
-                y[ind] = self.leafParameters[leafValue]["linearRegression"].predict(X[ind, :])
-                # Limit extrapolation
-                extrapolationRange = self.linearRegressionExtrapolationRatio * (
-                                        self.leafParameters[leafValue]["max"] -
-                                        self.leafParameters[leafValue]["min"])
-                y[ind] = np.maximum(y[ind],
-                                    self.leafParameters[leafValue]["min"] - extrapolationRange)
-                y[ind] = np.minimum(y[ind],
-                                    self.leafParameters[leafValue]["max"] + extrapolationRange)
-
+        # Per-leaf linear (ridge) regression
+        for leafId, params in self.leafParameters.items():
+            ind = leafIds == leafId
+            if not ind.any():
+                continue
+            yLeaf = params["linearRegression"].predict(X[ind, :])
+            # Limit extrapolation beyond the range of each leaf's training targets
+            extrapolationRange = self.linearRegressionExtrapolationRatio * (
+                params["max"] - params["min"])
+            y[ind] = np.clip(yLeaf,
+                             params["min"] - extrapolationRange,
+                             params["max"] + extrapolationRange)
         return y
 
 
@@ -217,6 +228,13 @@ class DecisionTreeSharpener(object):
         training dataset and added (substracted) to the maxiumum (minimum)
         value.
 
+    leafRegressionAlpha: float (optional, default: 0.1)
+        Strength of the ridge penalty in the per-leaf linear regressions (only
+        used if perLeafLinearRegression is True). The high-resolution inputs
+        are standardised within each leaf first, so the value does not depend
+        on their units. Increase (e.g. to 0.5-1) if the inputs contain many
+        strongly correlated bands and the output looks noisy
+
     regressorOpt: dictionary (optional, default: {})
         Options to pass to DecisionTreeRegressor constructor See
         http://scikit-learn.org/stable/modules/generated/sklearn.tree.DecisionTreeRegressor.html
@@ -227,6 +245,8 @@ class DecisionTreeSharpener(object):
         Options to pass to BaggingRegressor constructor. See
         http://scikit-learn.org/stable/modules/generated/sklearn.ensemble.BaggingRegressor.html
         for possibilities.
+
+
 
     Returns
     -------
@@ -239,6 +259,7 @@ class DecisionTreeSharpener(object):
        Mining Approach for Sharpening Thermal Satellite Imagery over Land.
        Remote Sensing, 4(11), 3287-3319. https://doi.org/10.3390/rs4113287
     '''
+
     def __init__(self,
                  highResFiles,
                  lowResFiles,
@@ -250,6 +271,7 @@ class DecisionTreeSharpener(object):
                  disaggregatingTemperature=False,
                  perLeafLinearRegression=True,
                  linearRegressionExtrapolationRatio=0.25,
+                 leafRegressionAlpha=0.1,
                  regressorOpt={},
                  baggingRegressorOpt={}):
 
@@ -298,6 +320,7 @@ class DecisionTreeSharpener(object):
         # (see section 2.1 of Gao paper)
         self.perLeafLinearRegression = perLeafLinearRegression
         self.linearRegressionExtrapolationRatio = linearRegressionExtrapolationRatio
+        self.leafRegressionAlpha = leafRegressionAlpha
 
         self.regressorOpt = regressorOpt
         self.baggingRegressorOpt = baggingRegressorOpt
@@ -680,8 +703,10 @@ class DecisionTreeSharpener(object):
         # DecisionTreeRegressor. Otherwise use the standard one.
         if self.perLeafLinearRegression:
             baseRegressor = \
-                DecisionTreeRegressorWithLinearLeafRegression(self.linearRegressionExtrapolationRatio,
-                                                              self.regressorOpt)
+                DecisionTreeRegressorWithLinearLeafRegression(
+                    linearRegressionExtrapolationRatio=self.linearRegressionExtrapolationRatio,
+                    decisionTreeRegressorOpt=self.regressorOpt,
+                    leafRegressionAlpha=self.leafRegressionAlpha)
         else:
             baseRegressor = \
                 tree.DecisionTreeRegressor(**self.regressorOpt)
@@ -862,7 +887,7 @@ class CubistSharpener(DecisionTreeSharpener):
                                               lowResGoodQualityFlags,
                                               cvHomogeneityThreshold,
                                               movingWindowSize,
-                                              disaggregatingTemperature,
+                                              disaggregatingTemperature=disaggregatingTemperature,
                                               linearRegressionExtrapolationRatio=linearRegressionExtrapolationRatio,
                                               regressorOpt=regressorOpt,
                                               baggingRegressorOpt=baggingRegressorOpt)
@@ -1014,7 +1039,7 @@ class NeuralNetworkSharpener(DecisionTreeSharpener):
                                                      lowResGoodQualityFlags,
                                                      cvHomogeneityThreshold,
                                                      movingWindowSize,
-                                                     disaggregatingTemperature,
+                                                     disaggregatingTemperature=disaggregatingTemperature,
                                                      regressorOpt=regressorOpt,
                                                      baggingRegressorOpt=baggingRegressorOpt)
         self.regressionType = regressionType
