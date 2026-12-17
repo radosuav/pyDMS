@@ -23,6 +23,8 @@ dependencies = [
   "scipy",
   "numba",
   "pyproj>2.2.0",
+  "xarray",
+  "rioxarray",
 ]
 keywords = [
   "DMS",
@@ -40,7 +42,6 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-gdal = ["gdal>=3.0.0"]
 dev = [
   "build", 
   "pytest", 

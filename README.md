@@ -25,40 +25,18 @@ The implementation includes selecting training data based on homogeneity
 Additionally, the Decision Tree regressor can be replaced by Neural Network regressor.
 
 ## Installation
-```python_dms``` requires GDAL to be installed on your system.
-Since GDAL provides compiled binaries that vary by platform, this package does not bundle them. You will need to install GDAL yourself before installing ```python_dms```.
+```python_dms``` reads and writes rasters with [rioxarray](https://corteva.github.io/rioxarray/), which is built on [rasterio](https://rasterio.readthedocs.io/). The rasterio packages on PyPI include GDAL, so no separate GDAL installation is needed.
 
-1. **Install GDAL**
-    #### macOS (Homebrew)
-    ```
-    brew install gdal
-    ```
-    #### Ubuntu / Debian
-    ```
-    sudo apt-get update
-    sudo apt-get install -y gdal-bin libgdal-dev
-    ```
-    #### Windows
-    Download and install GDAL from GIS Internals or install via conda:
-    ```
-    conda install -c conda-forge gdal
-    ``` 
+Install with pip:
+```
+pip install python_dms
+```
 
-    You can verify your installation by running:
-    ```
-    gdalinfo --version
-    ``` 
+or download the project to your local system, enter the download directory and then type
 
-2. **Install ```python_dms```**
+`pip install .`
 
-    Once GDAL is installed and available in your environment, install python_dms with pip:
-    ```
-    pip install python_dms
-    ```
-
-    or download the project to your local system, enter the download directory and then type
-
-    `pip install .`
+Inputs can be file paths (str or pathlib.Path) or georeferenced xarray objects (rioxarray DataArrays or Datasets). Outputs are xarray DataArrays, which can be written to file with `pyDMS.pyDMSUtils.saveImg` (Cloud Optimized GeoTIFF, or netCDF for `.nc` files).
 
 ## Usage
 For usage template see [run_pyDMS.py](/run_pyDMS.py).

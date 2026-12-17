@@ -1,36 +1,14 @@
 # Getting started
 
 ## Installation
-```python_dms``` requires GDAL to be installed on your system.
-Since GDAL provides compiled binaries that vary by platform, this package does not bundle them. You will need to install GDAL yourself before installing ```python_dms```.
+```python_dms``` reads and writes rasters with [rioxarray](https://corteva.github.io/rioxarray/), which is built on [rasterio](https://rasterio.readthedocs.io/). The rasterio packages on PyPI include GDAL, so no separate GDAL installation is needed.
 
-1. **Install GDAL**
+Install with pip:
+```
+pip install python_dms
+```
 
-    #### macOS (Homebrew)
-    ```
-    brew install gdal
-    ```
-    #### Ubuntu / Debian
-    ```
-    sudo apt-get update
-    sudo apt-get install -y gdal-bin libgdal-dev
-    ```
-    #### Windows
-    Download and install GDAL from GIS Internals or install via conda:
-    ```
-    conda install -c conda-forge gdal
-    ``` 
-
-    You can verify your installation by running:
-    ```
-    gdalinfo --version
-    ``` 
-
-2. **Install ```python_dms```**
-
-    Once GDAL is installed and available in your environment, install python_dms with pip:
-    ```
-    pip install python_dms
-    ```
-
-    If GDAL is installed in a non-standard location, you may need to set the ```GDAL_LIBRARY_PATH``` environment variable before installing.
+If you use conda, you can also install the dependencies from conda-forge first:
+```
+conda install -c conda-forge rioxarray scikit-learn numba
+```

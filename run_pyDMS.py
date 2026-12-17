@@ -6,8 +6,6 @@ Copyright: (C) 2017, Radoslaw Guzinski
 import os
 import time
 
-from osgeo import gdal
-
 import pyDMS.pyDMSUtils as utils
 from pyDMS.pyDMS import DecisionTreeSharpener, NeuralNetworkSharpener
 from pyDMS.pyDMS import REG_sknn_ann, REG_sklearn_ann
@@ -57,25 +55,14 @@ if __name__ == "__main__":
                                                                    lowResMaskFilename,
                                                                    doCorrection=True)
     print("Saving output...")
-    highResFile = gdal.Open(highResFilename)
     if correctedImage is not None:
         outImage = correctedImage
     else:
         outImage = downscaledFile
-    # outData = utils.binomialSmoother(outData)
-    outFile = utils.saveImg(outImage.GetRasterBand(1).ReadAsArray(),
-                            outImage.GetGeoTransform(),
-                            outImage.GetProjection(),
-                            outputFilename)
-    residualFile = utils.saveImg(residualImage.GetRasterBand(1).ReadAsArray(),
-                                 residualImage.GetGeoTransform(),
-                                 residualImage.GetProjection(),
-                                 os.path.splitext(outputFilename)[0] + "_residual" +
-                                 os.path.splitext(outputFilename)[1])
-
-    outFile = None
-    residualFile = None
-    downsaceldFile = None
-    highResFile = None
+    # outImage = outImage.copy(data=utils.binomialSmoother(outImage.values))
+    utils.saveImg(outImage, outputFilename)
+    utils.saveImg(residualImage,
+                  os.path.splitext(outputFilename)[0] + "_residual" +
+                  os.path.splitext(outputFilename)[1])
 
     print(time.time() - start_time, "seconds")

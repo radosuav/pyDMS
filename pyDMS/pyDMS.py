@@ -5,11 +5,9 @@ Copyright: (C) 2017, Radoslaw Guzinski
 """
 
 import math
-import os
 from multiprocessing import Pool
 
 import numpy as np
-from osgeo import gdal
 from sklearn import tree, linear_model, ensemble, preprocessing, pipeline
 import sklearn.neural_network as ann_sklearn
 
@@ -177,17 +175,18 @@ class DecisionTreeSharpener(object):
 
     Parameters
     ----------
-    highResFiles: list of strings
-        A list of file paths to high-resolution images to be used during the
-        training of the sharpener.
+    highResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays or
+        Datasets of, high-resolution images to be used during the training of
+        the sharpener. A single item can also be given.
 
-    lowResFiles: list of strings
-        A list of file paths to low-resolution images to be used during the
-        training of the sharpener. There must be one low-resolution image
-        for each high-resolution image.
+    lowResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays of,
+        low-resolution images to be used during the training of the sharpener.
+        There must be one low-resolution image for each high-resolution image.
 
-    lowResQualityFiles: list of strings (optional, default: [])
-        A list of file paths to low-resolution quality images to be used to
+    lowResQualityFiles: list of str, pathlib.Path or xarray objects (optional, default: [])
+        A list of file paths to (or DataArrays of) low-resolution quality images to be used to
         mask out low-quality low-resolution pixels during training. If provided
         there must be one quality image for each low-resolution image.
 
@@ -275,20 +274,19 @@ class DecisionTreeSharpener(object):
                  regressorOpt={},
                  baggingRegressorOpt={}):
 
-        self.highResFiles = highResFiles
-        self.lowResFiles = lowResFiles
-        self.lowResQualityFiles = lowResQualityFiles
+        # Inputs can be file paths (str or pathlib.Path) or georeferenced xarray
+        # objects, given either as a list or as a single item.
+        self.highResFiles = utils._asList(highResFiles)
+        self.lowResFiles = utils._asList(lowResFiles)
+        self.lowResQualityFiles = [q for q in utils._asList(lowResQualityFiles)
+                                   if not utils._isEmpty(q)]
         self.lowResGoodQualityFlags = lowResGoodQualityFlags
 
         if len(self.highResFiles) != len(self.lowResFiles):
             print("There must be a matching high resolution file for each low resolution file")
             raise IOError
 
-        if len(self.lowResQualityFiles) == 0 or \
-           (len(self.lowResQualityFiles) == 1 and self.lowResQualityFiles[0] == ""):
-            self.useQuality_LR = False
-        else:
-            self.useQuality_LR = True
+        self.useQuality_LR = len(self.lowResQualityFiles) > 0
 
         if self.useQuality_LR and len(self.lowResQualityFiles) != len(self.lowResFiles):
             print("The number of quality files must be 0 or the same as number of low " +
@@ -349,21 +347,23 @@ class DecisionTreeSharpener(object):
         fileNum = 0
         for highResFile, lowResFile in zip(self.highResFiles, self.lowResFiles):
 
-            scene_HR = gdal.Open(highResFile)
-            scene_LR = gdal.Open(lowResFile)
+            scene_HR = utils.openRaster(highResFile)
+            scene_LR = utils.openRaster(lowResFile)
 
             # First subset and reproject low res scene to fit with
             # high res scene
             subsetScene_LR = utils.reprojectSubsetLowResScene(scene_HR, scene_LR)
-            data_LR = subsetScene_LR.GetRasterBand(1).ReadAsArray()
-            gt_LR = subsetScene_LR.GetGeoTransform()
+            data_LR = subsetScene_LR.values
+            transform_LR = subsetScene_LR.rio.transform()
 
             # Do the same with low res quality file (if provided) and flag
             # pixels which are considered to be of good quality
             if self.useQuality_LR:
-                quality_LR = gdal.Open(self.lowResQualityFiles[fileNum])
-                subsetQuality_LR = utils.reprojectSubsetLowResScene(scene_HR, quality_LR)
-                subsetQualityMask = subsetQuality_LR.GetRasterBand(1).ReadAsArray()
+                quality_LR = utils.openRaster(self.lowResQualityFiles[fileNum], masked=False)
+                subsetQuality_LR = utils.alignToGrid(
+                    utils.reprojectSubsetLowResScene(scene_HR, quality_LR, resampleAlg="nearest"),
+                    subsetScene_LR)
+                subsetQualityMask = subsetQuality_LR.values
                 qualityPix = np.in1d(subsetQualityMask.ravel(),
                                      self.lowResGoodQualityFlags).reshape(subsetQualityMask.shape)
                 quality_LR = None
@@ -401,11 +401,9 @@ class DecisionTreeSharpener(object):
                                                 data_LR.shape[1]))])
                         # Save the extents of this window in projection coordinates as
                         # UL and LR point coordinates
-                        ul = utils.pix2point([x*self.movingWindowSize, y*self.movingWindowSize],
-                                             gt_LR)
-                        lr = utils.pix2point([(x+1)*self.movingWindowSize,
-                                              (y+1)*self.movingWindowSize],
-                                             gt_LR)
+                        ul = transform_LR * (x*self.movingWindowSize, y*self.movingWindowSize)
+                        lr = transform_LR * ((x+1)*self.movingWindowSize,
+                                             (y+1)*self.movingWindowSize)
                         extents.append([ul, lr])
 
             # And always add the whole extent of low res image to also estimate
@@ -496,13 +494,13 @@ class DecisionTreeSharpener(object):
 
         Parameters
         ----------
-        highResFilename: string
-            Path to the high-resolution image file do be used during
-            disaggregation.
+        highResFilename: str, pathlib.Path or xarray object
+            Path to, or georeferenced (rioxarray) DataArray or Dataset of, the
+            high-resolution image to be used during disaggregation.
 
-        lowResFilename: string (optional, default: None)
-            Path to the low-resolution image file corresponding to the
-            high-resolution input file. If local regressions
+        lowResFilename: str, pathlib.Path or xarray object (optional, default: None)
+            Path to, or DataArray of, the low-resolution image corresponding to
+            the high-resolution input. If local regressions
             were trained and low-resolution filename is given then the local
             and global regressions will be combined based on residual values of
             the different regressions to the low-resolution image (see [Gao2012]
@@ -512,21 +510,18 @@ class DecisionTreeSharpener(object):
 
         Returns
         -------
-        outImage: GDAL memory file object
-            The file object contains an in-memory, georeferenced disaggregator
-            output.
+        outImage: xarray.DataArray
+            Georeferenced disaggregator output on the high-resolution grid.
+            Use utils.saveImg to write it to file.
         '''
 
         # Open and read the high resolution input file
-        highResFile = gdal.Open(highResFilename)
-        inData = np.zeros((highResFile.RasterYSize, highResFile.RasterXSize,
-                           highResFile.RasterCount))
-        for band in range(highResFile.RasterCount):
-            data = highResFile.GetRasterBand(band+1).ReadAsArray().astype(float)
-            no_data = highResFile.GetRasterBand(band+1).GetNoDataValue()
-            data[data == no_data] = np.nan
-            inData[:, :, band] = data
-        gt = highResFile.GetGeoTransform()
+        highResFile = utils.openRaster(highResFilename)
+        template = utils.firstBand(highResFile)
+        # (y, x, band) array; nodata is already NaN
+        inData = np.ascontiguousarray(np.moveaxis(highResFile.values.astype(float), 0, -1))
+        xDim, yDim = template.rio.x_dim, template.rio.y_dim
+        xIndex, yIndex = template.indexes[xDim], template.indexes[yDim]
 
         shape = inData.shape
         ysize = shape[0]
@@ -543,16 +538,20 @@ class DecisionTreeSharpener(object):
         for i, extent in enumerate(self.windowExtents):
             print(i)
             if self.reg[i] is not None:
-                [minX, minY] = utils.point2pix(extent[0], gt)  # UL
-                [minX, minY] = [max(minX, 0), max(minY, 0)]
-                [maxX, maxY] = utils.point2pix(extent[1], gt)  # LR
-                [maxX, maxY] = [min(maxX, xsize), min(maxY, ysize)]
-                windowInData = inData[minY:maxY, minX:maxX, :]
-                outWindowData[minY:maxY, minX:maxX] = \
-                    self._doPredict(windowInData, self.reg[i])
+                # High resolution pixels whose centres fall within the window
+                # extent (UL and LR corners in projection coordinates)
+                window = template.sel({xDim: slice(extent[0][0], extent[1][0]),
+                                       yDim: slice(extent[0][1], extent[1][1])})
+                if window.size == 0:
+                    continue
+                cols = slice(xIndex.get_loc(window[xDim].values[0]),
+                             xIndex.get_loc(window[xDim].values[-1]) + 1)
+                rows = slice(yIndex.get_loc(window[yDim].values[0]),
+                             yIndex.get_loc(window[yDim].values[-1]) + 1)
+                windowInData = inData[rows, cols, :]
+                outWindowData[rows, cols] = self._doPredict(windowInData, self.reg[i])
                 if self.reg[-1] is not None:
-                    outFullData[minY:maxY, minX:maxX] = \
-                        self._doPredict(windowInData, self.reg[-1])
+                    outFullData[rows, cols] = self._doPredict(windowInData, self.reg[-1])
 
         # If there were no moving windows then do the downscailing on the whole input image
         if np.all(np.isnan(outFullData)) and self.reg[-1] is not None:
@@ -565,30 +564,18 @@ class DecisionTreeSharpener(object):
         # If corresponding low resolution file is provided then combine the two
         # regressions based on residuals (see section 2.3 of Gao paper)
         elif lowResFilename is not None:
-            lowResScene = gdal.Open(lowResFilename)
-            outWindowScene = utils.saveImg(outWindowData,
-                                           highResFile.GetGeoTransform(),
-                                           highResFile.GetProjection(),
-                                           "MEM",
-                                           noDataValue=np.nan)
-            windowedResidual_LR, gt_LR = self._calculateResidual(outWindowScene, lowResScene)
+            lowResScene = utils.openRaster(lowResFilename)
+            outWindowScene = utils.arrayToDataArray(outWindowData, template)
+            windowedResidual_LR = self._calculateResidual(outWindowScene, lowResScene)
             outWindowScene = None
-            outFullScene = utils.saveImg(outFullData,
-                                         highResFile.GetGeoTransform(),
-                                         highResFile.GetProjection(),
-                                         "MEM",
-                                         noDataValue=np.nan)
-            fullResidual_LR, gt_LR = self._calculateResidual(outFullScene, lowResScene)
+            outFullScene = utils.arrayToDataArray(outFullData, template)
+            fullResidual_LR = self._calculateResidual(outFullScene, lowResScene)
             lowResScene = None
-            # windowed weight
+            # windowed weight (on the low resolution grid)
             ww_LR = (1/windowedResidual_LR)**2/((1/windowedResidual_LR)**2 +
                                                 (1/fullResidual_LR)**2)
-            wwLowResScene = utils.saveImg(ww_LR,
-                                          gt_LR,
-                                          highResFile.GetProjection(),
-                                          "MEM",
-                                          noDataValue=np.nan)
-            ww = utils.resampleLowResToHighRes(wwLowResScene, outFullScene)
+            ww_LR = ww_LR.astype(np.float32).rio.write_nodata(np.nan, encoded=False)
+            ww = utils.resampleLowResToHighRes(ww_LR, outFullScene)
             ww = np.clip(ww, 0.0, 1.0)
             # full weight
             fw = 1 - ww
@@ -604,11 +591,7 @@ class DecisionTreeSharpener(object):
         nanInd = np.any(nanInd, -1)
         outData[nanInd] = np.nan
 
-        outImage = utils.saveImg(outData,
-                                 highResFile.GetGeoTransform(),
-                                 highResFile.GetProjection(),
-                                 "MEM",
-                                 noDataValue=np.nan)
+        outImage = utils.arrayToDataArray(outData, template, name="sharpened")
 
         highResFile = None
         inData = None
@@ -621,16 +604,16 @@ class DecisionTreeSharpener(object):
 
         Parameters
         ----------
-        disaggregatedFile: string or GDAL file object
-            If string, path to the disaggregated image file; if gdal file
-            object, the disaggregated image.
+        disaggregatedFile: str, pathlib.Path or xarray.DataArray
+            Path to, or DataArray of (e.g. the output of applySharpener), the
+            disaggregated image.
 
-        lowResFilename: string
-            Path to the low-resolution image file corresponding to the
-            high-resolution disaggregated image.
+        lowResFilename: str, pathlib.Path or xarray.DataArray
+            Path to, or DataArray of, the low-resolution image corresponding to
+            the high-resolution disaggregated image.
 
-        lowResQualityFilename: string (optional, default: None)
-            Path to low-resolution quality image file. If provided then low
+        lowResQualityFilename: str, pathlib.Path or xarray.DataArray (optional, default: None)
+            Path to, or DataArray of, the low-resolution quality image. If provided then low
             quality values are masked out during residual analysis. Otherwise
             all values are considered to be of good quality.
 
@@ -641,49 +624,37 @@ class DecisionTreeSharpener(object):
 
         Returns
         -------
-        residualImage: GDAL memory file object
-            The file object contains an in-memory, georeferenced residual image.
+        residualImage: xarray.DataArray
+            Georeferenced residual image on the low-resolution grid (in the
+            high-resolution projection).
 
-        correctedImage: GDAL memory file object
-            The file object contains an in-memory, georeferenced residual
-            corrected disaggregated image, or None if doCorrection was set to
+        correctedImage: xarray.DataArray
+            Georeferenced residual corrected disaggregated image on the
+            high-resolution grid, or None if doCorrection was set to
             False.
         '''
 
-        if not os.path.isfile(str(disaggregatedFile)):
-            scene_HR = disaggregatedFile
-        else:
-            scene_HR = gdal.Open(disaggregatedFile)
-        scene_LR = gdal.Open(lowResFilename)
-        if lowResQualityFilename is not None:
-            quality_LR = gdal.Open(lowResQualityFilename)
+        scene_HR = utils.firstBand(utils.openRaster(disaggregatedFile))
+        scene_LR = utils.openRaster(lowResFilename)
+        if not utils._isEmpty(lowResQualityFilename):
+            quality_LR = utils.openRaster(lowResQualityFilename, masked=False)
         else:
             quality_LR = None
 
-        residual_LR, gt_res = self._calculateResidual(scene_HR, scene_LR, quality_LR)
-        residualImage = utils.saveImg(residual_LR,
-                                      gt_res,
-                                      scene_HR.GetProjection(),
-                                      "MEM",
-                                      noDataValue=np.nan)
+        residual_LR = self._calculateResidual(scene_HR, scene_LR, quality_LR)
+        residualImage = residual_LR.astype(np.float32).rio.write_nodata(np.nan, encoded=False)
+        residualImage.name = "residual"
         residual_HR = utils.resampleLowResToHighRes(residualImage, scene_HR)
 
         if doCorrection:
-            corrected = residual_HR + scene_HR.GetRasterBand(1).ReadAsArray()
-            correctedImage = utils.saveImg(corrected,
-                                           scene_HR.GetGeoTransform(),
-                                           scene_HR.GetProjection(),
-                                           "MEM",
-                                           noDataValue=np.nan)
+            corrected = residual_HR + scene_HR.values
+            correctedImage = utils.arrayToDataArray(corrected, scene_HR,
+                                                    name="sharpened_corrected")
         else:
             correctedImage = None
 
-        print("LR residual bias: "+str(np.nanmean(residual_LR)))
-        print("LR residual RMSD: "+str(np.nanmean(residual_LR**2)**0.5))
-
-        scene_HR = None
-        scene_LR = None
-        quality_LR = None
+        print("LR residual bias: "+str(np.nanmean(residual_LR.values)))
+        print("LR residual RMSD: "+str(np.nanmean(residual_LR.values**2)**0.5))
 
         return residualImage, correctedImage
 
@@ -741,20 +712,20 @@ class DecisionTreeSharpener(object):
 
         # First subset and reproject original (low res) scene to fit with
         # downscaled (high res) scene
-        subsetScene_LR = utils.reprojectSubsetLowResScene(downscaledScene,
-                                                          originalScene,
-                                                          resampleAlg=gdal.GRA_NearestNeighbour)
-        data_LR = subsetScene_LR.GetRasterBand(1).ReadAsArray().astype(float)
-        gt_LR = subsetScene_LR.GetGeoTransform()
+        downscaledScene = utils.firstBand(downscaledScene)
+        subsetScene_LR = utils.reprojectSubsetLowResScene(downscaledScene, originalScene,
+                                                          resampleAlg="nearest")
+        data_LR = subsetScene_LR.values.astype(float)
 
         # If quality file for the low res scene is provided then mask out all
         # bad quality pixels in the subsetted LR scene. Otherwise assume that all
         # low res pixels are of good quality.
         if originalSceneQuality is not None:
-            subsetQuality_LR = utils.reprojectSubsetLowResScene(downscaledScene,
-                                                                originalSceneQuality,
-                                                                resampleAlg=gdal.GRA_NearestNeighbour)
-            goodPixMask_LR = subsetQuality_LR.GetRasterBand(1).ReadAsArray()
+            subsetQuality_LR = utils.alignToGrid(
+                utils.reprojectSubsetLowResScene(downscaledScene, originalSceneQuality,
+                                                 resampleAlg="nearest"),
+                subsetScene_LR)
+            goodPixMask_LR = subsetQuality_LR.values
             goodPixMask_LR = np.in1d(goodPixMask_LR.ravel(),
                                      self.lowResGoodQualityFlags).reshape(goodPixMask_LR.shape)
             data_LR[~goodPixMask_LR] = np.nan
@@ -763,11 +734,7 @@ class DecisionTreeSharpener(object):
         if self.disaggregatingTemperature:
             # When working with tempratures they should be converted to
             # radiance values before aggregating to be physically accurate.
-            radianceScene = utils.saveImg(downscaledScene.GetRasterBand(1).ReadAsArray()**4,
-                                          downscaledScene.GetGeoTransform(),
-                                          downscaledScene.GetProjection(),
-                                          "MEM",
-                                          noDataValue=np.nan)
+            radianceScene = utils.arrayToDataArray(downscaledScene.values**4, downscaledScene)
             resMean, _ = utils.resampleHighResToLowRes(radianceScene,
                                                        subsetScene_LR)
             # Find the residual (difference) between the two)
@@ -778,7 +745,8 @@ class DecisionTreeSharpener(object):
             # Find the residual (difference) between the two
             residual_LR = data_LR - resMean[:, :, 0]
 
-        return residual_LR, gt_LR
+        # Return the residual as a DataArray on the subsetted low resolution grid
+        return subsetScene_LR.copy(data=residual_LR).rio.write_nodata(np.nan, encoded=False)
 
 
 class CubistSharpener(DecisionTreeSharpener):
@@ -801,17 +769,18 @@ class CubistSharpener(DecisionTreeSharpener):
 
     Parameters
     ----------
-    highResFiles: list of strings
-        A list of file paths to high-resolution images to be used during the
-        training of the sharpener.
+    highResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays or
+        Datasets of, high-resolution images to be used during the training of
+        the sharpener. A single item can also be given.
 
-    lowResFiles: list of strings
-        A list of file paths to low-resolution images to be used during the
-        training of the sharpener. There must be one low-resolution image
-        for each high-resolution image.
+    lowResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays of,
+        low-resolution images to be used during the training of the sharpener.
+        There must be one low-resolution image for each high-resolution image.
 
-    lowResQualityFiles: list of strings (optional, default: [])
-        A list of file paths to low-resolution quality images to be used to
+    lowResQualityFiles: list of str, pathlib.Path or xarray objects (optional, default: [])
+        A list of file paths to (or DataArrays of) low-resolution quality images to be used to
         mask out low-quality low-resolution pixels during training. If provided
         there must be one quality image for each low-resolution image.
 
@@ -952,17 +921,18 @@ class NeuralNetworkSharpener(DecisionTreeSharpener):
 
     Parameters
     ----------
-    highResFiles: list of strings
-        A list of file paths to high-resolution images to be used during the
-        training of the sharpener.
+    highResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays or
+        Datasets of, high-resolution images to be used during the training of
+        the sharpener. A single item can also be given.
 
-    lowResFiles: list of strings
-        A list of file paths to low-resolution images to be used during the
-        training of the sharpener. There must be one low-resolution image
-        for each high-resolution image.
+    lowResFiles: list of str, pathlib.Path or xarray objects
+        A list of file paths to, or georeferenced (rioxarray) DataArrays of,
+        low-resolution images to be used during the training of the sharpener.
+        There must be one low-resolution image for each high-resolution image.
 
-    lowResQualityFiles: list of strings (optional, default: [])
-        A list of file paths to low-resolution quality images to be used to
+    lowResQualityFiles: list of str, pathlib.Path or xarray objects (optional, default: [])
+        A list of file paths to (or DataArrays of) low-resolution quality images to be used to
         mask out low-quality low-resolution pixels during training. If provided
         there must be one quality image for each low-resolution image.
 
